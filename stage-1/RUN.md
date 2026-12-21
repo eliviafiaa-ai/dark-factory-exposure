@@ -7,10 +7,11 @@ docker build -t exposure-stage-1 .
 docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage-1
 ```
 
-The service listens on `PORT` (default `8080`). The JSON state file is stored at
-`/data/exposure.json`; keep the mounted volume to preserve state across container
-restarts. The image uses only the Python standard library at runtime and makes no
-outbound network calls.
+The service listens on `PORT` (default `8080`). The JSON state and its private
+export-signing key are stored at `/data/exposure.json` and
+`/data/exposure.json.key`; keep the mounted volume to preserve state and valid
+export/import signatures across container restarts. The image uses only the
+Python standard library at runtime and makes no outbound network calls.
 
 Check readiness with:
 

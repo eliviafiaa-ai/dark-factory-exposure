@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -76,6 +78,7 @@ class Store:
         self.lock = threading.RLock()
         self.pending_idempotency = None
         os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+        self.mac_key = self.load_mac_key()
         try:
             with open(DB_PATH, "r", encoding="utf-8") as f:
                 self.s = json.load(f)
@@ -83,6 +86,34 @@ class Store:
         except FileNotFoundError:
             self.s = new_state()
             self.persist()
+
+    def load_mac_key(self):
+        """Keep the export signing key beside durable state, never in exports."""
+        key_path = DB_PATH + ".key"
+        try:
+            with open(key_path, "rb") as f:
+                key = f.read()
+            if len(key) != 32:
+                raise RuntimeError("invalid state signing key")
+            return key
+        except FileNotFoundError:
+            key = secrets.token_bytes(32)
+            try:
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                with open(key_path, "rb") as f:
+                    key = f.read()
+                if len(key) != 32:
+                    raise RuntimeError("invalid state signing key")
+                return key
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+                f.flush()
+                os.fsync(f.fileno())
+            return key
+
+    def sign_export(self, payload):
+        return hmac.new(self.mac_key, canonical(payload).encode(), hashlib.sha256).hexdigest()
 
     def persist(self):
         raw = canonical(self.s).encode()
@@ -316,11 +347,14 @@ def handle(method, path, query, headers, body):
         return response(204)
     if path == "/_test/export" and method == "GET":
         st=STORE.snapshot(); payload={"format":"exposure-stage-1-v1","state":st}
-        return response(200,{**payload,"sha256":hashlib.sha256(canonical(payload).encode()).hexdigest()})
+        return response(200,{**payload,"sha256":hashlib.sha256(canonical(payload).encode()).hexdigest(),"signature":STORE.sign_export(payload)})
     if path == "/_test/import" and method == "POST":
-        fields(body,["format","state","sha256"])
+        fields(body,["format","state","sha256","signature"])
         payload={"format":body["format"],"state":body["state"]}
-        if body["format"]!="exposure-stage-1-v1" or not isinstance(body["sha256"],str) or hashlib.sha256(canonical(payload).encode()).hexdigest()!=body["sha256"]: fail(422,"validation_failed","invalid export document")
+        expected_hash=hashlib.sha256(canonical(payload).encode()).hexdigest()
+        expected_signature=STORE.sign_export(payload)
+        if body["format"]!="exposure-stage-1-v1" or not isinstance(body["sha256"],str) or not hmac.compare_digest(expected_hash,body["sha256"]): fail(422,"validation_failed","invalid export document")
+        if not isinstance(body["signature"],str) or not hmac.compare_digest(expected_signature,body["signature"]): fail(422,"validation_failed","export signature is invalid")
         try: STORE.validate_state(body["state"])
         except Exception: fail(422,"validation_failed","invalid export state")
         STORE.restore(body["state"])
