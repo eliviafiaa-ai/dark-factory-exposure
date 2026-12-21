@@ -235,10 +235,57 @@ def migrate_stage2_state(old):
     """Add Stage 3 history/dependency fields to a Stage 2 export."""
     s=json.loads(canonical(old))
     s.setdefault("as_of_floor",s.get("highest_day",0))
+    for record in s.get("idempotency",{}).values():
+        record.setdefault("response_raw",legacy_response_raw(record,stage=2))
     for event in s.get("release_events",[]):event.setdefault("requires",[])
     for exposure in list(s.get("exposures",{}).values())+list(s.get("exposure_history",[])):
         exposure.setdefault("version_history",[{"day":exposure.get("opened_day",s.get("highest_day",0)),"version":exposure["version"]}])
     return s
+
+
+def legacy_response_raw(record,stage):
+    """Rebuild the original compact JSON encoding for pre-Stage-3 cache entries."""
+    path=record.get("path",""); value=record.get("response")
+    if not isinstance(value,dict):return json.dumps(value,separators=(",",":"),ensure_ascii=False)
+    if "error" in value:
+        error=value["error"]
+        value={"error":{"code":error["code"],"message":error["message"]}}
+    elif path=="/releases":
+        fields=("ecosystem","package","version","day","requires") if stage>=3 else ("ecosystem","package","version","day") if stage>=2 else ("package","version","day")
+        release=dict(value["release"])
+        if "requires" in release:
+            release["requires"]=[{"package":req["package"],"range":{k:req["range"][k] for k in ("introduced","fixed") if k in req["range"]}} for req in release["requires"]]
+        value={"release":{k:release[k] for k in fields if k in release}}
+    elif path=="/advisories" or path.endswith("/exploited"):
+        fields=("advisory_id","ecosystem","package","ranges","severity","likelihood","published_day","exploited_day") if stage>=2 else ("advisory_id","package","ranges","severity","likelihood","published_day","exploited_day")
+        adv=value["advisory"]
+        if "ranges" in adv:adv["ranges"]=[{k:r[k] for k in ("introduced","fixed") if k in r} for r in adv["ranges"]]
+        value={"advisory":{k:adv[k] for k in fields if k in adv}}
+    elif re.fullmatch(r"/deployments/[^/]+/(?:scans|changes)",path):
+        dep=value["deployment"]
+        fields=("deployment_id","team_id","criticality","windows","packages","last_scan_day")
+        packages=[]
+        for item in dep["packages"]:
+            pfields=("ecosystem","package","version") if stage>=2 else ("package","version")
+            packages.append({k:item[k] for k in pfields if k in item})
+        ordered={}
+        for key in fields:
+            if key in dep:ordered[key]=packages if key=="packages" else dep[key]
+        value={"deployment":ordered}
+    elif path=="/plans":
+        plan=value["plan"]; upgrades=[]
+        for item in plan["upgrades"]:
+            ufields=("deployment_id","ecosystem","package","version") if stage>=2 else ("deployment_id","package","version")
+            upgrades.append({k:item[k] for k in ufields if k in item})
+        value={"plan":{"day":plan["day"],"slots":plan["slots"],"upgrades":upgrades}}
+    elif path=="/tokens":
+        token=value["token"]
+        value={"token":{k:token[k] for k in (("team_id","day") if "team_id" in token else ("role","day")) if k in token}}
+    elif path=="/yanks":
+        value={"yank":{k:value["yank"][k] for k in ("ecosystem","package","version","day")}}
+    elif path=="/freezes":
+        value={"freeze":{k:value["freeze"][k] for k in ("deployment_id","from","until","day")}}
+    return json.dumps(value,separators=(",",":"),ensure_ascii=False)
 
 
 class Store:
@@ -246,6 +293,7 @@ class Store:
     def __init__(self):
         self.lock = threading.RLock()
         self.pending_idempotency = None
+        self.replay_raw = None
         os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
         try:
             with open(DB_PATH, "r", encoding="utf-8") as f:
@@ -657,6 +705,7 @@ def err(error):
 
 def handle(method, path, query, headers, body):
     """Called while STORE.lock is held; returns (status, JSON value or None)."""
+    STORE.replay_raw=None
     s = STORE.s
     if path == "/health" and method == "GET": return response(200, {"status": "ok"})
     if path == "/dashboard" and method == "GET": return response(200, DASHBOARD_HTML)
@@ -696,7 +745,9 @@ def handle(method, path, query, headers, body):
         try:
             if body["format"]=="exposure-stage-1-v1":imported=migrate_stage2_state(migrate_stage1_state(body["state"]))
             elif body["format"]=="exposure-stage-2-v1":imported=migrate_stage2_state(body["state"])
-            else:imported=body["state"]
+            else:
+                imported=json.loads(canonical(body["state"]))
+                for record in imported.get("idempotency",{}).values():record.setdefault("response_raw",legacy_response_raw(record,stage=3))
             STORE.validate_state(imported)
         except Exception: fail(422,"validation_failed","invalid export state")
         STORE.restore(imported)
@@ -843,6 +894,7 @@ def handle(method, path, query, headers, body):
     old=s["idempotency"].get(idem_key)
     if old:
         if old["path"]!=path or old["body"]!=body_fingerprint: fail(409,"idempotency_key_reuse","key was already used for a different request")
+        if isinstance(old.get("response_raw"),str):STORE.replay_raw=old["response_raw"].encode("utf-8")
         return response(old["status"],old["response"])
     STORE.pending_idempotency={"key":idem_key,"path":path,"body":body_fingerprint}
     if day<s["highest_day"]: fail(409,"stale_time","day is lower than the highest accepted day")
@@ -913,7 +965,7 @@ def handle(method, path, query, headers, body):
         result=response(201,{"freeze":freeze})
 
     s["highest_day"]=max(s["highest_day"],day)
-    s["idempotency"][idem_key]={"path":path,"body":body_fingerprint,"status":result[0],"response":result[1]}
+    s["idempotency"][idem_key]={"path":path,"body":body_fingerprint,"status":result[0],"response":result[1],"response_raw":json.dumps(result[1],separators=(",",":"),ensure_ascii=False)}
     STORE.persist()
     STORE.pending_idempotency=None
     return result
@@ -922,9 +974,9 @@ def handle(method, path, query, headers, body):
 class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
     def log_message(self, fmt, *args): pass
-    def _write(self,status,obj):
+    def _write(self,status,obj,raw_override=None):
         is_html=isinstance(obj,str) and obj.startswith("<!doctype html>")
-        raw=b"" if obj is None else (obj.encode() if is_html else json.dumps(obj,separators=(",",":"),ensure_ascii=False).encode())
+        raw=b"" if obj is None else (obj.encode() if is_html else raw_override if raw_override is not None else json.dumps(obj,separators=(",",":"),ensure_ascii=False).encode())
         self.send_response(status)
         if obj is not None:
             self.send_header("Content-Type","text/html; charset=utf-8" if is_html else "application/json; charset=utf-8")
@@ -945,10 +997,10 @@ class Handler(BaseHTTPRequestHandler):
                     status,obj=err(e)
                     pending=STORE.pending_idempotency
                     if pending is not None:
-                        STORE.s["idempotency"][pending["key"]]={**pending,"status":status,"response":obj}
+                        STORE.s["idempotency"][pending["key"]]={**pending,"status":status,"response":obj,"response_raw":json.dumps(obj,separators=(",",":"),ensure_ascii=False)}
                         STORE.pending_idempotency=None
                         STORE.persist()
-                self._write(status,obj)
+                self._write(status,obj,STORE.replay_raw)
         except Exception:
             self._write(500,{"error":{"code":"internal_error","message":"internal server error"}})
     do_GET=_handle
