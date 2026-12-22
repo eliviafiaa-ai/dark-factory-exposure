@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/hatch/workspace/hackathons/dark-factory",
+  "sessions": 9,
+  "models": {
+    "gpt-6-luna": {
+      "input": 1575308,
+      "cache_write": 0,
+      "cache_read": 85992601,
+      "output": 457087,
+      "first": "2026-12-21T17:35:20.962Z",
+      "last": "2026-12-21T19:56:56.512Z",
+      "sessions": 9
+    }
+  }
+}
